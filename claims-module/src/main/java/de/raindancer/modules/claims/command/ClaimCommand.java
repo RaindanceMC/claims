@@ -515,33 +515,11 @@ public final class ClaimCommand implements IClaimCommand {
             claims.messages().send(player, "claim.who", "usage", "/claim " + args[0] + " <player>");
             return;
         }
-        Claim claim = maybe.get();
         Optional<UUID> subject = resolve(claims, player, args[1]);
         if (subject.isEmpty()) {
             return;
         }
-        UUID who = subject.get();
-        if (claim.isOwner(who)) {
-            claims.messages().send(player, "claim.already-an-owner", "player", args[1]);
-            return;
-        }
-        if (adding) {
-            claim.memberOrCreate(who).applyDefaultTrust();
-            claims.messages().send(player, "claim.trusted", "player", args[1], "claim", claim.name());
-            // Told if they are online to be told — otherwise the only way to find out is walking into
-            // the claim and noticing the border no longer refuses you.
-            Player theirs = claims.server().getPlayer(who);
-            if (theirs != null) {
-                claims.messages().send(theirs, "notify.trusted",
-                        "player", player.getName(), "claim", claim.name());
-            }
-        } else if (claim.removeMember(who)) {
-            claims.messages().send(player, "claim.untrusted", "player", args[1], "claim", claim.name());
-        } else {
-            claims.messages().send(player, "claim.not-trusted", "player", args[1]);
-            return;
-        }
-        claims.claimService().saveAsync(claim);
+        Trusting.change(claims, player, maybe.get(), subject.get(), args[1], adding, player.getName());
     }
 
     /**

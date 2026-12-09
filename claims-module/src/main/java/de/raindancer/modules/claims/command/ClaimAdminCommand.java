@@ -3,8 +3,6 @@ package de.raindancer.modules.claims.command;
 import de.raindancer.core.platform.command.MistypedCommand;
 import de.raindancer.modules.claims.model.Claim;
 import de.raindancer.modules.claims.model.ClaimNames;
-import de.raindancer.modules.claims.model.Claim;
-import de.raindancer.modules.claims.model.ClaimNames;
 import de.raindancer.modules.claims.ClaimServices;
 import de.raindancer.modules.claims.util.Subjects;
 import io.papermc.paper.command.brigadier.BasicCommand;
@@ -76,6 +74,8 @@ public final class ClaimAdminCommand implements IClaimCommand {
             case "reload" -> reload(claims, sender);
             case "delete" -> delete(claims, sender, args);
             case "transfer" -> transfer(claims, sender, args);
+            case "trust" -> trust(claims, sender, args, true);
+            case "untrust" -> trust(claims, sender, args, false);
             case "why", "diagnose" -> why(claims, sender);
             case "here", "info" -> here(claims, sender);
             case "alignvisitors" -> alignVisitors(claims, sender);
@@ -436,20 +436,50 @@ public final class ClaimAdminCommand implements IClaimCommand {
             claims.messages().send(sender, "claim.who", "usage", "/claimadmin delete <owner/claim>");
             return;
         }
-        ClaimNames.Resolution found = claims.names().resolve(args[1], null);
-        if (found.isAmbiguous()) {
-            claims.messages().send(sender, "error.ambiguous-claim",
-                    "candidates", claims.names().describeCandidates(found.candidates()));
-            return;
-        }
-        Optional<Claim> claim = found.claim();
+        Optional<Claim> claim = named(claims, sender, args[1]);
         if (claim.isEmpty()) {
-            claims.messages().send(sender, "error.no-such-claim", "claim", args[1]);
             return;
         }
         String name = claims.names().qualified(claim.get());
         claims.claimService().delete(claim.get(), sender instanceof Player player ? player : null);
         claims.messages().send(sender, "admin.claim-deleted", "claim", name);
+    }
+
+    /** Any claim by its {@code owner/claim} name, saying why when there is not exactly one. */
+    private static Optional<Claim> named(ClaimServices claims, CommandSender sender, String text) {
+        ClaimNames.Resolution found = claims.names().resolve(text, null);
+        if (found.isAmbiguous()) {
+            claims.messages().send(sender, "error.ambiguous-claim",
+                    "candidates", claims.names().describeCandidates(found.candidates()));
+            return Optional.empty();
+        }
+        if (found.claim().isEmpty()) {
+            claims.messages().send(sender, "error.no-such-claim", "claim", text);
+        }
+        return found.claim();
+    }
+
+    /**
+     * Trusts or untrusts somebody in any claim by name, from the console too. {@code /claim trust} only knows
+     * the claim under the typer's feet, so an owner who is offline could not have anybody trusted at all.
+     * The trusted player is told it came from the owner, since the admin acted for them.
+     */
+    private void trust(ClaimServices claims, CommandSender sender, String[] args, boolean adding) {
+        if (args.length < 3) {
+            claims.messages().send(sender, "claim.who",
+                    "usage", "/claimadmin " + args[0].toLowerCase(Locale.ROOT) + " <owner/claim> <player>");
+            return;
+        }
+        Optional<Claim> claim = named(claims, sender, args[1]);
+        if (claim.isEmpty()) {
+            return;
+        }
+        Optional<UUID> who = Subjects.one(claims.server(), claims.messages(), sender, args[2]);
+        if (who.isEmpty()) {
+            return;
+        }
+        Trusting.change(claims, sender, claim.get(), who.get(), args[2], adding,
+                claims.names().primaryOwner(claim.get()));
     }
 
     /**
@@ -466,15 +496,8 @@ public final class ClaimAdminCommand implements IClaimCommand {
                     "usage", "/claimadmin transfer <owner/claim> <new owner>");
             return;
         }
-        ClaimNames.Resolution found = claims.names().resolve(args[1], null);
-        if (found.isAmbiguous()) {
-            claims.messages().send(sender, "error.ambiguous-claim",
-                    "candidates", claims.names().describeCandidates(found.candidates()));
-            return;
-        }
-        Optional<Claim> claim = found.claim();
+        Optional<Claim> claim = named(claims, sender, args[1]);
         if (claim.isEmpty()) {
-            claims.messages().send(sender, "error.no-such-claim", "claim", args[1]);
             return;
         }
         Optional<UUID> newOwner = Subjects.one(claims.server(), claims.messages(), sender, args[2]);
@@ -500,7 +523,7 @@ public final class ClaimAdminCommand implements IClaimCommand {
     public Collection<String> suggest(CommandSourceStack source, String[] args) {
         if (args.length <= 1) {
             List<String> words = new ArrayList<>(List.of(
-                    "bypass", "overview", "flags", "zone", "reload", "delete", "transfer", "why",
+                    "bypass", "overview", "flags", "zone", "reload", "delete", "transfer", "trust", "untrust", "why",
                     "here", "alignvisitors", "stick", "save", "manual", "upkeep", "server"));
             if (args.length == 1) {
                 String prefix = args[0].toLowerCase(Locale.ROOT);
@@ -508,7 +531,8 @@ public final class ClaimAdminCommand implements IClaimCommand {
             }
             return words;
         }
-        if (args.length == 2 && (args[0].equalsIgnoreCase("delete") || args[0].equalsIgnoreCase("transfer"))) {
+        boolean claimThenPlayer = List.of("transfer", "trust", "untrust").contains(args[0].toLowerCase(Locale.ROOT));
+        if (args.length == 2 && (args[0].equalsIgnoreCase("delete") || claimThenPlayer)) {
             String prefix = args[1].toLowerCase(Locale.ROOT);
             List<String> claims = new ArrayList<>(services.get().names().suggestions(null));
             claims.removeIf(claim -> !claim.toLowerCase(Locale.ROOT).startsWith(prefix));
@@ -536,7 +560,7 @@ public final class ClaimAdminCommand implements IClaimCommand {
             return List.of();
         }
         if (args.length == 2 && args[0].equalsIgnoreCase("stick")
-                || args.length == 3 && args[0].equalsIgnoreCase("transfer")) {
+                || args.length == 3 && claimThenPlayer) {
             return Subjects.suggest(services.get().server(), source.getSender(), args[args.length - 1], who -> true);
         }
         return List.of();

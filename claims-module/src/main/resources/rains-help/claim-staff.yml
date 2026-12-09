@@ -34,7 +34,7 @@ sections:
   - question: How do I delete or hand over a claim?
     title: Deleting and transferring
     text: |
-      {cmd:/claimadmin delete <owner/claim>} deletes a claim; {cmd:/claimadmin transfer <owner/claim> <new owner>} gives it away. The name is <i>owner/claim</i> so two players' "home" are not ambiguous; tab-complete helps. Neither is click-to-run, on purpose. Deleting does not refund the owner (it is not "them" giving it up), but the claim's bank contents go to you.
+      {cmd:/claimadmin delete <owner/claim>} deletes a claim; {cmd:/claimadmin transfer <owner/claim> <new owner>} gives it away. {cmd:/claimadmin trust <owner/claim> <player>} and {cmd:untrust} work like /claim trust without standing in the claim, from the console too; the player is told it came from the owner. The name is <i>owner/claim</i> so two players' "home" are not ambiguous; tab-complete helps. Neither is click-to-run, on purpose. Deleting does not refund the owner (it is not "them" giving it up), but the claim's bank contents go to you.
   - question: How do I keep spawn unclaimable?
     title: No-claim zones
     text: |
