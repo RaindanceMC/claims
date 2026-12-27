@@ -36,16 +36,33 @@ public final class UpkeepNotices {
         }
     }
 
-    /** Bills {@code owners} now, tells them, and tells {@code admin} what it came to. */
-    public static void billNowAndReport(ClaimServices services, CommandSender admin, List<java.util.UUID> owners) {
+    /**
+     * Bills {@code owners} now, tells them, tells {@code admin} what it came to, and then runs {@code afterwards} on
+     * their thread: a page drawn before that still shows the old accounts.
+     */
+    public static void billNowAndReport(ClaimServices services, CommandSender admin, List<java.util.UUID> owners,
+                                        Runnable afterwards) {
         UpkeepService upkeep = services.upkeep();
         if (!upkeep.enabled()) {
             services.messages().send(admin, "upkeep.admin-off");
             return;
         }
-        List<UpkeepService.Billing> billed = upkeep.billNow(owners);
-        tellOwners(services, billed);
-        report(services, admin, billed);
+        if (!(admin instanceof Player player)) {
+            // The console and RCON only collect what is said while the command runs.
+            List<UpkeepService.Billing> billed = upkeep.billNow(owners);
+            tellOwners(services, billed);
+            report(services, admin, billed);
+            afterwards.run();
+            return;
+        }
+        Scheduling.async(services.plugin(), () -> {
+            List<UpkeepService.Billing> billed = upkeep.billNow(owners);
+            tellOwners(services, billed);
+            Scheduling.entity(services.plugin(), player, () -> {
+                report(services, player, billed);
+                afterwards.run();
+            });
+        });
     }
 
     static void report(ClaimServices services, CommandSender admin, List<UpkeepService.Billing> billed) {

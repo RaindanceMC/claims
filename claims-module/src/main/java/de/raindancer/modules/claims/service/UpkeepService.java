@@ -16,7 +16,9 @@ import de.raindancer.modules.claims.store.ClaimRegistry;
 import de.raindancer.modules.claims.store.UpkeepStore;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +26,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
@@ -99,6 +103,9 @@ public final class UpkeepService implements IClaimService, DebtKeeper {
     private final Map<UUID, UpkeepAccount> accounts = new ConcurrentHashMap<>();
     private final Map<UUID, Object> locks = new ConcurrentHashMap<>();
     private volatile Predicate<UUID> discount = who -> false;
+    private volatile Executor later = Runnable::run;
+    private final AtomicBoolean unsaved = new AtomicBoolean();
+    private final Object saving = new Object();
 
     public UpkeepService(ClaimRegistry claims, UpkeepStore store, ClaimSettings settings, LongSupplier clock) {
         this.claims = claims;
@@ -106,6 +113,18 @@ public final class UpkeepService implements IClaimService, DebtKeeper {
         this.settings = settings;
         this.clock = clock;
         accounts.putAll(store.load());
+    }
+
+    /** Where the accounts are written when a debt is paid off: every write is all of them, so never where it is earned. */
+    public void writeOn(Executor threads) {
+        this.later = threads;
+    }
+
+    /** Writes what is still waiting to be written. For the way down. */
+    public void flush() {
+        if (unsaved.compareAndSet(true, false)) {
+            save();
+        }
     }
 
     @Override
@@ -223,18 +242,16 @@ public final class UpkeepService implements IClaimService, DebtKeeper {
 
     // ------------------------------------------------------------ billing
 
-    /** Bills everyone who is due; returns only the ones something happened to. */
+    /**
+     * Bills everyone who is due; returns only the ones something happened to. Writes the accounts and asks guilds'
+     * banks: off the server's threads.
+     */
     public List<Billing> settleAll() {
-        List<Billing> happened = new ArrayList<>();
         if (!enabled()) {
-            return happened;
+            return new ArrayList<>();
         }
-        for (UUID owner : owners()) {
-            Billing billing = settle(owner);
-            if (billing.outcome() != Outcome.NOT_DUE) {
-                happened.add(billing);
-            }
-        }
+        List<Billing> happened = bill(owners());
+        happened.removeIf(billing -> billing.outcome() == Outcome.NOT_DUE);
         refreshProtection();
         return happened;
     }
@@ -254,24 +271,16 @@ public final class UpkeepService implements IClaimService, DebtKeeper {
      * Bills these owners now instead of when they are due, skipping any first-sight grace; their next bill is a
      * full period from now. Owners without land are skipped. Returns what happened to the ones billed.
      */
-    public List<Billing> billNow(java.util.Collection<UUID> owners) {
-        List<Billing> billed = new ArrayList<>();
+    public List<Billing> billNow(Collection<UUID> owners) {
         if (!enabled()) {
-            return billed;
+            return new ArrayList<>();
         }
-        Set<UUID> holding = owners();
-        for (UUID owner : new LinkedHashSet<>(owners)) {
-            if (!holding.contains(owner)) {
-                continue;
-            }
-            synchronized (lockOf(owner)) {
-                // Due now, through the same settle as the timer: the due time is written before the money is
-                // asked for, so this can no more charge twice than a regular bill can.
-                UpkeepAccount account = account(owner);
-                put(owner, new UpkeepAccount(clock.getAsLong(), account.owed(), account.since()));
-                billed.add(settle(owner));
-            }
-        }
+        Set<UUID> now = new LinkedHashSet<>(owners);
+        now.retainAll(owners());
+        // Due now, through the same way as the timer: the due time is written before the money is asked for, so
+        // this can no more charge twice than a regular bill can.
+        now.forEach(owner -> dueAt(owner, clock.getAsLong()));
+        List<Billing> billed = bill(now);
         refreshProtection();
         return billed;
     }
@@ -307,31 +316,73 @@ public final class UpkeepService implements IClaimService, DebtKeeper {
     }
 
     public Billing settle(UUID owner) {
-        if (!enabled()) {
-            return new Billing(owner, Outcome.NOT_DUE, Money.ZERO);
+        return enabled() ? bill(List.of(owner)).getFirst() : new Billing(owner, Outcome.NOT_DUE, Money.ZERO);
+    }
+
+    /** A bill to be collected: when it had been due, how much it is, and the guilds' part of that. */
+    private record Due(long since, Money bill, Map<String, Money> shares) {
+    }
+
+    /**
+     * Bills whoever of these is due, in one round: everybody's next due time is moved on and written once, before
+     * anybody's money is asked for, so a crash can cost a bill but never charge one twice. What is owed after that
+     * is written once more.
+     */
+    private List<Billing> bill(Collection<UUID> owners) {
+        Map<UUID, Due> due = new LinkedHashMap<>();
+        boolean moved = false;
+        for (UUID owner : owners) {
+            synchronized (lockOf(owner)) {
+                long now = clock.getAsLong();
+                UpkeepAccount account = accounts.get(owner);
+                if (account != null && now < account.nextDue()) {
+                    continue;
+                }
+                // Seen for the first time: a full period of grace, so turning upkeep on does not send a bill to
+                // everybody in the same minute.
+                Money bill = account == null ? Money.ZERO : billFor(owner);
+                if (bill.isPositive()) {
+                    due.put(owner, new Due(account.nextDue(), bill, guildShares(owner)));
+                }
+                dueAt(owner, now + settings.upkeepPeriodMillis());
+                moved = true;
+            }
         }
+        if (moved) {
+            save();
+        }
+        List<Billing> billed = new ArrayList<>();
+        boolean changed = false;
+        for (UUID owner : owners) {
+            Due bill = due.get(owner);
+            if (bill == null) {
+                billed.add(new Billing(owner, Outcome.NOT_DUE, Money.ZERO));
+                continue;
+            }
+            try {
+                Billing billing = collect(owner, bill);
+                changed |= billing.outcome() != Outcome.PAID;
+                billed.add(billing);
+            } catch (RuntimeException failed) {
+                // Whether they were charged is anybody's guess: this bill is dropped, the others go on.
+                log.error(failed, "Billing {} for their land failed; they are billed again next time.", owner);
+            }
+        }
+        if (changed) {
+            save();
+        }
+        return billed;
+    }
+
+    private void dueAt(UUID owner, long when) {
+        accounts.compute(owner, (who, account) -> account == null ? new UpkeepAccount(when, 0L, 0L)
+                : new UpkeepAccount(when, account.owed(), account.since()));
+    }
+
+    private Billing collect(UUID owner, Due due) {
         synchronized (lockOf(owner)) {
-            long now = clock.getAsLong();
-            long period = settings.upkeepPeriodMillis();
-            UpkeepAccount account = accounts.get(owner);
-            if (account == null) {
-                // Seen for the first time: a full period of grace, so turning upkeep on does not send a bill
-                // to everybody in the same minute.
-                put(owner, new UpkeepAccount(now + period, 0L, 0L));
-                return new Billing(owner, Outcome.NOT_DUE, Money.ZERO);
-            }
-            if (now < account.nextDue()) {
-                return new Billing(owner, Outcome.NOT_DUE, Money.ZERO);
-            }
-            Money bill = billFor(owner);
-            if (!bill.isPositive()) {
-                put(owner, new UpkeepAccount(now + period, account.owed(), account.since()));
-                return new Billing(owner, Outcome.NOT_DUE, Money.ZERO);
-            }
-            put(owner, new UpkeepAccount(now + period, account.owed(), account.since()));
-            Map<String, Money> shares = guildShares(owner);
-            Money ownPart = bill;
-            for (Money share : shares.values()) {
+            Money ownPart = due.bill();
+            for (Money share : due.shares().values()) {
                 ownPart = ownPart.minus(share);
             }
             Money paid = Money.ZERO;
@@ -341,7 +392,7 @@ public final class UpkeepService implements IClaimService, DebtKeeper {
                 if (result.outcome() == EconomyResult.Outcome.UNAVAILABLE) {
                     // No economy (yet) or it is down: ask again next time rather than turning it into a debt.
                     // Nobody has been charged yet, the guilds are asked only after this.
-                    put(owner, account);
+                    dueAt(owner, due.since());
                     return new Billing(owner, Outcome.UNAVAILABLE, Money.ZERO);
                 }
                 if (result.succeeded()) {
@@ -350,7 +401,7 @@ public final class UpkeepService implements IClaimService, DebtKeeper {
                     missed = missed.plus(Fees.quote(SOURCE, ownPart));
                 }
             }
-            for (Map.Entry<String, Money> share : shares.entrySet()) {
+            for (Map.Entry<String, Money> share : due.shares().entrySet()) {
                 Money quoted = Fees.quote(SOURCE, share.getValue());
                 if (de.raindancer.core.social.team.Groups.pay(share.getKey(), quoted, REASON)) {
                     paid = paid.plus(quoted);
@@ -366,8 +417,9 @@ public final class UpkeepService implements IClaimService, DebtKeeper {
             if (!missed.isPositive()) {
                 return new Billing(owner, Outcome.PAID, paid);
             }
-            long since = account.since() > 0 ? account.since() : now;
-            put(owner, new UpkeepAccount(now + period, Math.addExact(account.owed(), missed.minor()), since));
+            UpkeepAccount account = account(owner);
+            long since = account.since() > 0 ? account.since() : clock.getAsLong();
+            accounts.put(owner, new UpkeepAccount(account.nextDue(), Math.addExact(account.owed(), missed.minor()), since));
             return new Billing(owner, Outcome.ARREARS, missed);
         }
     }
@@ -440,7 +492,10 @@ public final class UpkeepService implements IClaimService, DebtKeeper {
     private Money reduce(UUID owner, Money amount) {
         UpkeepAccount account = account(owner);
         long left = Math.max(0L, account.owed() - amount.minor());
-        put(owner, new UpkeepAccount(account.nextDue(), left, left == 0 ? 0L : account.since()));
+        accounts.put(owner, new UpkeepAccount(account.nextDue(), left, left == 0 ? 0L : account.since()));
+        if (unsaved.compareAndSet(false, true)) {
+            later.execute(this::flush);
+        }
         return Money.of(left);
     }
 
@@ -477,11 +532,13 @@ public final class UpkeepService implements IClaimService, DebtKeeper {
         return locks.computeIfAbsent(owner, key -> new Object());
     }
 
-    private void put(UUID owner, UpkeepAccount account) {
-        accounts.put(owner, account);
-        if (!store.save(Map.copyOf(accounts))) {
-            log.error("Could not write upkeep.yml; the schedule and arrears are right in memory but a restart "
-                    + "would forget them.");
+    private void save() {
+        // Copied and written in one step: a slower writer must not put an older copy over a newer one.
+        synchronized (saving) {
+            if (!store.save(Map.copyOf(accounts))) {
+                log.error("Could not write upkeep.yml; the schedule and arrears are right in memory but a restart "
+                        + "would forget them.");
+            }
         }
     }
 }

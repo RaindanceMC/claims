@@ -371,10 +371,19 @@ public final class ClaimsModule implements FlexModule {
      */
     private void startUpkeep(ModuleContext context) {
         upkeep.refreshProtection();
-        var task = Scheduling.globalTimer(context.plugin(), 20L * 30, 20L * 60, handle -> {
-            UpkeepNotices.tellOwners(services, upkeep.settleAll());
+        // Writes the accounts and asks the guilds' banks, for everybody due at once: never inside a tick.
+        upkeep.writeOn(task -> Scheduling.async(context.plugin(), task));
+        context.closeWith(upkeep::flush);
+        var task = Scheduling.asyncTimer(context.plugin(), 30, 60, handle -> {
+            try {
+                UpkeepNotices.tellOwners(services, upkeep.settleAll());
+            } catch (RuntimeException failed) {
+                context.log().error(failed, "Billing the land owners failed; tried again in a minute.");
+            }
         });
-        context.closeWith(task::cancel);
+        if (task != null) {
+            context.closeWith(task::cancel);
+        }
     }
 
     /**

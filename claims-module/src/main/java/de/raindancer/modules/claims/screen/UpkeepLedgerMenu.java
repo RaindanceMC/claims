@@ -148,9 +148,8 @@ public final class UpkeepLedgerMenu extends PaginatedMenu<UpkeepService.Standing
                 List.of("<gray>Charged at once instead of when due.",
                         "<gray>Whoever cannot pay is put in arrears."),
                 () -> {
-                    UpkeepNotices.billNowAndReport(services, viewer, owners);
                     picked.clear();
-                    open();
+                    UpkeepNotices.billNowAndReport(services, viewer, owners, this::open);
                 }).open();
     }
 }

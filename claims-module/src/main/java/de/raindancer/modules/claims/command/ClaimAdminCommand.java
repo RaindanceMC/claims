@@ -184,7 +184,7 @@ public final class ClaimAdminCommand implements IClaimCommand {
                     owners.add(who.get());
                 }
             }
-            de.raindancer.modules.claims.service.UpkeepNotices.billNowAndReport(claims, sender, owners);
+            de.raindancer.modules.claims.service.UpkeepNotices.billNowAndReport(claims, sender, owners, () -> { });
             return;
         }
         if (sender instanceof Player player && args.length == 1) {

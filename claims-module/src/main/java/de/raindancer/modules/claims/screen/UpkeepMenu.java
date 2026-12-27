@@ -122,8 +122,7 @@ public final class UpkeepMenu extends ClaimScreen {
                                     return;
                                 }
                                 de.raindancer.modules.claims.service.UpkeepNotices.billNowAndReport(
-                                        services(), viewer, List.of(me));
-                                open();
+                                        services(), viewer, List.of(me), this::open);
                             }).open());
         }
 

@@ -56,7 +56,7 @@ class UpkeepServiceTest {
     }
 
     /** A balance book that records every call it gets, with its source. */
-    static final class Bank implements Economy {
+    static class Bank implements Economy {
         final Map<UUID, Long> balances = new HashMap<>();
         final List<String> calls = new ArrayList<>();
 
